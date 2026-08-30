@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.auto.tfvars
+!assets/terraform/prod/platform/dns.auto.tfvars
+.env
+.env.*
+*.pem
+.DS_Store

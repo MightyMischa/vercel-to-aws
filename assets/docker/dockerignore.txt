@@ -1,0 +1,97 @@
+# Build context for the Dockerfile. Anything listed here never reaches a layer.
+#
+# The first block is the one that matters: an untracked .env with live secrets
+# sits in the repo root, and `COPY . .` would bake it into the build stage —
+# and from there into the registry build cache. The Dockerfile additionally
+# refuses to build if a .env* file slips through.
+.env
+.env.*
+*.pem
+.deploy-secrets-DO-NOT-COMMIT-*.txt
+backup-*.sql
+prisma/.env
+
+# VCS, CI and editor/agent state
+.git
+.github
+.husky
+.vscode
+.idea
+.claude
+.codex
+.agents
+.firecrawl
+.vercel
+.superpowers
+skills-lock.json
+
+# Installed and built inside the image, never copied in
+node_modules
+**/node_modules
+.next
+**/.next
+.pnpm-store
+.turbo
+.swc
+.eslintcache
+.cache
+out
+build
+dist
+coverage
+*.tsbuildinfo
+
+# scripts/ is NOT excluded: the `dbtools` target ships the repository's own
+# database gates (check-rls-coverage, check-app-role-grants,
+# check-migration-preflight) so they can run inside the VPC, where the RDS
+# instance is reachable. The runtime and migrate targets copy explicit paths
+# and never pick it up.
+
+# Tests, planning, docs, scratch and native shells
+tests
+.planning
+.tmp-*
+.playwright-auth
+.playwright-mcp
+playwright-report
+test-results
+e2e-audit
+graphify-out
+audit
+audit-artifacts
+docs
+mockups
+Acme
+playground
+playgrounds
+remotion
+android
+ios
+terraform
+data
+prisma/rollbacks
+prisma/*.ts
+playwright.config.ts
+vitest.*.config.ts
+vitest.config.ts
+docker-compose.test.yml
+Dockerfile
+capacitor.config.ts
+next.config.mobile.js
+
+# Root-level one-offs (playground HTML, exports, scratch scripts)
+*.html
+*.md
+*.pdf
+*.py
+*.png
+*.jpg
+*.jpeg
+*.csv
+*.sql
+*.ps1
+*.log
+*.zip
+*.rar
+check-subscription.js
+get-player-id.js

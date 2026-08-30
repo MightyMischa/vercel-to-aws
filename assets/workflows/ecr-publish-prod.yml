@@ -1,0 +1,394 @@
+name: ECR publish (production)
+
+# The production sibling of ecr-publish-staging.yml. Same shape, same proofs, no
+# AWS secret in the repository: GitHub's OIDC token is exchanged for
+# acme-gha-ecr-publisher-prod, whose trust is pinned to this repository AND
+# this environment.
+#
+# Five things differ from staging, and four of them are the reason this is a
+# separate file rather than a matrix:
+#
+#   1. `workflow_dispatch` only. Staging rebuilds on any branch whenever an image
+#      input changes, which is right for an environment that exists to be
+#      rebuilt. Here it would mint an immutable prod-<sha> from unreviewed code
+#      on any feature branch, and the ECR lifecycle rule matches the `prod-`
+#      PREFIX and keeps 60 images - one commit publishes three, so twenty
+#      commits of branch noise evicts the artefact production is running from
+#      its own rollback window. Which commit production is built from is a
+#      deliberate answer here, the same reason terraform/prod/env refuses to
+#      default its image tags.
+#
+#   2. Missing NEXT_PUBLIC_* values are a HARD FAILURE, not a warning. Staging
+#      falls back to placeholders because its URL did not exist until the first
+#      rollout. In prod the same fallback bakes https://staging.invalid into the
+#      client bundle of an immutable image, and NOTHING downstream catches it:
+#      the smoke test below asserts the value it was built with, Terraform's
+#      web_image_tag validation only checks the tag shape, and the mismatch
+#      surfaces months later as invitation links pointing at a domain that does
+#      not exist. NEXT_PUBLIC_* is inlined at build time, so there is no runtime
+#      rescue and no way to patch it without a rebuild.
+#
+#   3. NEXT_PUBLIC_APP_URL is asserted to equal https://app.example.com exactly.
+#      A typo is as unrecoverable as an empty value and looks like nothing.
+#
+#   4. The smoke test runs the image with the URL it was BUILT with, read back
+#      out of the build args, rather than a hardcoded constant. Staging's
+#      hardcoded https://staging.invalid happens to agree with its own fallback,
+#      which means the test agrees with the bug rather than catching it.
+#
+#   5. The image tag comes from the commit actually checked out, and that commit
+#      must be contained in main. `github.sha` is the SHA of the ref at DISPATCH
+#      time; a branch that moves in between would have one commit's image pushed
+#      under another commit's immutable tag, or - worse - the run seeing the
+#      unrelated tag already present, skipping the push, and finishing green
+#      having published nothing.
+#
+# The GitHub environment name is `Production` with a capital P - that is what
+# exists on the repository, and the role's trust policy is an exact StringEquals
+# on `repo:acme-org/acme-app:environment:Production`, with no wildcard. If
+# terraform/prod/platform was applied with a different casing, the assume step
+# fails with "Not authorized to perform sts:AssumeRoleWithWebIdentity" and
+# nothing says which casing was expected. `terraform -chdir=terraform/prod/platform
+# output oidc_trust_subject` prints the string the role requires; the "Show OIDC
+# claims" step below prints the string this job presents. They must match.
+#
+# NEXT_PUBLIC_* are environment VARIABLES, never secrets: they are inlined into
+# the client bundle and are public by construction, and masking them would hide
+# exactly the misconfiguration the checks below exist to surface.
+
+# Dispatch only, and with NO free-form ref input. GitHub's own dispatch UI
+# already lets a branch or tag be chosen, and that choice is what `github.ref`
+# and the checkout below both resolve. An `inputs.ref` on top of it would accept
+# any commit-ish, which is how a production image gets built from unreviewed
+# feature-branch code without anything in the run saying so.
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: ecr-publish-prod
+
+env:
+  AWS_REGION: eu-central-1
+  # Not a secret: the ARN only reveals the account id, which CLAUDE.md lists anyway.
+  AWS_ROLE_ARN: arn:aws:iam::111111111111:role/acme-gha-ecr-publisher-prod
+  ECR_REPOSITORY: acme
+  ECR_CACHE_REPOSITORY: acme-buildcache
+  # IMAGE_TAG is deliberately NOT set here. `github.sha` is the SHA of the ref at
+  # the moment the workflow was DISPATCHED, and the branch can move between that
+  # moment and the checkout below. Tagging with it would let one commit's image
+  # be pushed under another commit's immutable tag - or, worse, let the run see
+  # that the unrelated tag already exists, skip the push, and finish green
+  # without publishing anything. It is derived from the commit actually checked
+  # out, in the first step. Prefix-first because the ECR lifecycle rules match on
+  # prefixes (terraform/README.md).
+  #
+  # The one value the whole environment is keyed on. Asserted, not assumed.
+  EXPECTED_APP_URL: https://app.example.com
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: Production
+    # A full Next.js build from a cold cache takes ~10 min. The prod account's
+    # buildcache repository starts EMPTY, so expect the first run here to sit
+    # near the top of this budget with no branch cache to fall back on.
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: acme_migrate_check
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Full history: the containment check below needs main's commits, and
+          # a shallow clone has none of them.
+          fetch-depth: 0
+
+      # Provenance, before anything is built. Two questions, both answered from
+      # the working tree rather than from event context.
+      - name: Pin the tag to the checked-out commit, and require it to be on main
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          echo "checked out $SHA (dispatch context said ${{ github.sha }})"
+
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error title=not on main::$SHA is not contained in origin/main. Production images are built from reviewed code only - merge first, then dispatch against main."
+            exit 1
+          fi
+
+          # Everything downstream reads this, not github.sha.
+          echo "IMAGE_TAG=prod-${SHA}" >> "$GITHUB_ENV"
+          echo "::notice title=building::prod-${SHA}"
+
+      # Prints the claims the trust policy is pinned to - never the token itself.
+      # `sub` is the one that has to match terraform's oidc_trust_subject output.
+      - name: Show OIDC claims
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+            core.info(`sub=${claims.sub}`);
+            core.info(`aud=${claims.aud}`);
+            core.info(`job_workflow_ref=${claims.job_workflow_ref}`);
+
+      - name: Assume the publisher role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: gha-ecr-publish-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Who am I
+        run: |
+          aws sts get-caller-identity
+          acct=$(aws sts get-caller-identity --query Account --output text)
+          [ "$acct" = "111111111111" ] || { echo "::error::assumed a role in $acct, expected the production account 111111111111"; exit 1; }
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image names, cache refs and build arguments
+        id: meta
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          # Build-time values from the `Production` environment variables.
+          VAR_APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL }}
+          VAR_MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+          VAR_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
+          VAR_VAPID_PUBLIC_KEY: ${{ vars.NEXT_PUBLIC_VAPID_PUBLIC_KEY }}
+          VAR_TURNSTILE_SITE_KEY: ${{ vars.NEXT_PUBLIC_TURNSTILE_SITE_KEY }}
+          VAR_IN_APP_TOURS: ${{ vars.NEXT_PUBLIC_IN_APP_TOURS }}
+        run: |
+          set -euo pipefail
+          echo "image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "migrate_image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}-migrate" >> "$GITHUB_OUTPUT"
+          echo "dbtools_image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}-dbtools" >> "$GITHUB_OUTPUT"
+          branch_ref="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9_.-' '-')"
+          echo "cache_branch=${REGISTRY}/${ECR_CACHE_REPOSITORY}:${branch_ref}" >> "$GITHUB_OUTPUT"
+          echo "cache_main=${REGISTRY}/${ECR_CACHE_REPOSITORY}:main" >> "$GITHUB_OUTPUT"
+
+          # No placeholders here. A build argument that is missing in prod
+          # produces a working image with the wrong contents, and every gate
+          # downstream still passes, so the failure has to happen now.
+          fail=0
+          require() { # name value
+            if [ -z "$2" ]; then
+              echo "::error title=Production variable unset::$1 is not set on the Production environment. NEXT_PUBLIC_* is inlined into the client bundle at build time, so this cannot be corrected without a rebuild." >&2
+              fail=1
+            fi
+          }
+          require NEXT_PUBLIC_APP_URL "$VAR_APP_URL"
+          require NEXT_PUBLIC_MARKETING_URL "$VAR_MARKETING_URL"
+          require NEXT_PUBLIC_VAPID_PUBLIC_KEY "$VAR_VAPID_PUBLIC_KEY"
+          require NEXT_PUBLIC_TURNSTILE_SITE_KEY "$VAR_TURNSTILE_SITE_KEY"
+          if [ "$VAR_APP_URL" != "$EXPECTED_APP_URL" ]; then
+            echo "::error title=NEXT_PUBLIC_APP_URL mismatch::Production has '$VAR_APP_URL', this workflow expects '$EXPECTED_APP_URL'. It must equal terraform/prod/env's app_url or the image emits links to a host that does not serve it." >&2
+            fail=1
+          fi
+          [ "$fail" = 0 ] || exit 1
+
+          # Genuinely optional, and said out loud rather than defaulted:
+          #  - NEXT_PUBLIC_API_URL is read only by the Capacitor native builds.
+          #  - NEXT_PUBLIC_IN_APP_TOURS gates the tour surface.
+          opt() { # name value
+            if [ -n "$2" ]; then echo "$1=$2"; else
+              echo "::notice title=optional variable unset::$1 is not set on Production - left unset" >&2
+            fi
+          }
+          {
+            echo 'build_args<<EOF_ARGS'
+            echo "NEXT_PUBLIC_APP_URL=$VAR_APP_URL"
+            echo "NEXT_PUBLIC_MARKETING_URL=$VAR_MARKETING_URL"
+            echo "NEXT_PUBLIC_VAPID_PUBLIC_KEY=$VAR_VAPID_PUBLIC_KEY"
+            echo "NEXT_PUBLIC_TURNSTILE_SITE_KEY=$VAR_TURNSTILE_SITE_KEY"
+            opt NEXT_PUBLIC_API_URL "$VAR_API_URL"
+            opt NEXT_PUBLIC_IN_APP_TOURS "$VAR_IN_APP_TOURS"
+            echo 'EOF_ARGS'
+          } >> "$GITHUB_OUTPUT"
+
+      # The repository is IMMUTABLE: a re-run of an already published commit
+      # must still verify the build, but skip the push instead of failing on it.
+      - name: Check whether this commit is already published
+        id: published
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "::notice::${IMAGE_TAG} already exists in ECR - the push steps are skipped"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+          cache-to: type=registry,ref=${{ steps.meta.outputs.cache_branch }},mode=max
+
+      - name: Build the migrate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrate
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.migrate_image }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+
+      - name: Build the dbtools image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dbtools
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.dbtools_image }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+
+      - name: Image sizes and layer hygiene
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DBTOOLS_IMAGE: ${{ steps.meta.outputs.dbtools_image }}
+        run: |
+          set -euo pipefail
+          for img in "$IMAGE" "$MIGRATE_IMAGE" "$DBTOOLS_IMAGE"; do
+            size=$(docker image inspect --format '{{.Size}}' "$img")
+            echo "::notice title=image size::${img##*/} = $((size / 1024 / 1024)) MB"
+            if docker history --no-trunc --format '{{.CreatedBy}}' "$img" | grep -E '\.env'; then
+              echo "::error::a layer of $img references a .env file"; exit 1
+            fi
+            leaked=$(docker run --rm --entrypoint find "$img" / -xdev -name '.env*' -not -path '*/node_modules/*' 2>/dev/null || true)
+            if [ -n "$leaked" ]; then
+              echo "::error::.env file inside $img:"; echo "$leaked"; exit 1
+            fi
+          done
+          echo "no .env in any layer or filesystem"
+
+      # The client bundle is the only place a wrong NEXT_PUBLIC_APP_URL is
+      # visible, and it is visible there forever. Staging cannot run this check:
+      # its own fallback value would satisfy it.
+      - name: The built bundle carries the production URL, and no placeholder
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          hits=$(docker run --rm --entrypoint sh "$IMAGE" -c \
+            "grep -rl 'staging.invalid' /app/.next 2>/dev/null || true")
+          if [ -n "$hits" ]; then
+            echo "::error::the placeholder https://staging.invalid is baked into the production bundle:"; echo "$hits"; exit 1
+          fi
+          found=$(docker run --rm --entrypoint sh "$IMAGE" -c \
+            "grep -rl 'app.example.com' /app/.next 2>/dev/null | head -1")
+          [ -n "$found" ] || { echo "::error::${EXPECTED_APP_URL} does not appear anywhere in the built bundle"; exit 1; }
+          echo "bundle carries ${EXPECTED_APP_URL} and no placeholder"
+
+      # Throwaway secrets for the boot-time validators (src/instrumentation.ts).
+      # Generated here, used once, never written anywhere. DATABASE_URL points at
+      # a closed port on purpose: liveness must answer without a database.
+      # The URL is the one the image was BUILT with, not a constant, so this step
+      # cannot silently agree with a wrong build.
+      - name: Smoke test - /api/health/live without a database
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          rnd() { openssl rand -hex 32; }
+          docker run -d --name acme-smoke -p 3000:3000 \
+            -e NEXT_PUBLIC_APP_URL="$EXPECTED_APP_URL" \
+            -e DATABASE_URL=postgresql://nobody:nobody@127.0.0.1:1/nowhere \
+            -e DATABASE_MIGRATE_URL=postgresql://nobody:nobody@127.0.0.1:1/nowhere \
+            -e JWT_SECRET="$(rnd)" -e TOTP_TEMP_SECRET="$(rnd)" -e TRUSTED_DEVICE_SECRET="$(rnd)" \
+            -e ADMIN_JWT_SECRET="$(rnd)" -e ADMIN_TOTP_TEMP_SECRET="$(rnd)" -e IMPERSONATION_SECRET="$(rnd)" \
+            "$IMAGE"
+          ok=0
+          out=""
+          for _ in $(seq 1 30); do
+            if out=$(curl -fsS http://127.0.0.1:3000/api/health/live 2>/dev/null); then
+              echo "$out"; ok=1; break
+            fi
+            sleep 2
+          done
+          echo "--- container log ---"; docker logs acme-smoke
+          docker rm -f acme-smoke >/dev/null
+          [ "$ok" = 1 ] || { echo "::error::/api/health/live did not answer 200 within 60 s"; exit 1; }
+          echo "$out" | grep -q '"status":"ok"'
+
+      - name: Migrate test - every migration against a disposable postgres:17
+        env:
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DB_URL: postgresql://postgres:postgres@127.0.0.1:5432/acme_migrate_check
+        run: |
+          set -euo pipefail
+          expected=$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          echo "expecting ${expected} migrations"
+          docker run --rm --network host \
+            -e DATABASE_URL="$DB_URL" -e DATABASE_MIGRATE_URL="$DB_URL" \
+            "$MIGRATE_IMAGE" | tee migrate.log
+          grep -q "${expected} migrations found" migrate.log
+          # A second run must find nothing to do.
+          docker run --rm --network host \
+            -e DATABASE_URL="$DB_URL" -e DATABASE_MIGRATE_URL="$DB_URL" \
+            "$MIGRATE_IMAGE" migrate status | tee status.log
+          grep -q "Database schema is up to date" status.log
+
+      - name: Push all three images
+        if: steps.published.outputs.exists == 'false'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DBTOOLS_IMAGE: ${{ steps.meta.outputs.dbtools_image }}
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE"
+          docker push "$MIGRATE_IMAGE"
+          docker push "$DBTOOLS_IMAGE"
+          echo "pushed $IMAGE, $MIGRATE_IMAGE and $DBTOOLS_IMAGE"
+
+      - name: Verify the images exist in ECR
+        run: |
+          aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" imageTag="${IMAGE_TAG}-migrate" imageTag="${IMAGE_TAG}-dbtools" \
+            --query 'imageDetails[].{tags:imageTags,pushedAt:imagePushedAt,sizeBytes:imageSizeInBytes}' \
+            --output table
+          echo "::notice title=apply with these::terraform -chdir=terraform/prod/env apply -var web_image_tag=${IMAGE_TAG} -var migrate_image_tag=${IMAGE_TAG}-migrate -var dbtools_image_tag=${IMAGE_TAG}-dbtools"

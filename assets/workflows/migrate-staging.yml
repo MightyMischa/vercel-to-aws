@@ -1,0 +1,191 @@
+name: Staging DB Migration
+
+# Applies prisma/migrations/ to the staging RDS instance — as an ECS RunTask
+# with the commit's own `migrate` image (assessment §11.2, phase 3), not from
+# the runner: the database sits in private subnets and has no route to the
+# internet or to GitHub.
+#
+# STRUCTURAL SAFETY — this workflow cannot reach production:
+#   1. No database URL exists anywhere in GitHub. The task reads the RDS-managed
+#      master secret inside the VPC; the runner only ever sees ECS task ids.
+#   2. The role it assumes (acme-gha-migrate-staging, terraform/modules/
+#      github-ecs-runtask-role) may run exactly one task family in exactly one
+#      cluster of the STAGING account. There is no production role, cluster
+#      or account it could be pointed at by changing a variable.
+#   3. The trust policy is pinned to this repository's `staging` environment.
+#
+# WHAT RUNS INSIDE THE TASK: docker/migrate-entrypoint.sh assembles the URL
+# from PGHOST/PGUSER/PGPASSWORD (username + password are separate Secrets
+# Manager keys, so RDS rotating the password never strands the task) and
+# execs `prisma migrate deploy`. A second task runs `migrate status` so the
+# workflow ends on "Database schema is up to date!" rather than on a hopeful
+# exit code.
+#
+# GATES: the repo-static RLS context-wrapping gate stays on the runner. The
+# three database gates (RLS coverage, migration preflight, app-role grants)
+# used to connect from the runner; against RDS they have to run inside the
+# VPC as well — that port is the next slice and is tracked in the assessment.
+#
+# ROLLOUT: workflow_dispatch only until two runs have gone green, then the
+# push-to-main trigger below.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit whose migrate image to run (default: this ref). The ECR publish workflow must have published staging-<sha>-migrate."
+        required: false
+        type: string
+
+  # --- Enable after two green manual runs -----------------------------------
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - 'prisma/migrations/**'
+  #     - 'prisma/schema.prisma'
+
+concurrency:
+  group: migrate-staging # one staging apply at a time, globally
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-central-1
+  # Not secrets: ARNs and names only reveal the account id, which CLAUDE.md lists anyway.
+  AWS_ROLE_ARN: arn:aws:iam::222222222222:role/acme-gha-migrate-staging
+  ECR_REPOSITORY: acme
+  ECS_CLUSTER: acme-staging
+  TASK_FAMILY: acme-migrate-staging
+  LOG_GROUP: /acme/staging/migrate
+  ENVIRONMENT: staging
+
+jobs:
+  migrate-staging:
+    name: prisma migrate deploy (staging RDS, ECS RunTask)
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Repo-static: every route that touches Prisma is wrapped in an RLS
+      # context. Needs no database, so it stays on the runner.
+      - name: Gate — RLS route context-wrapping
+        run: node scripts/check-rls-context-wrapping.js
+
+      - name: Assume the migrate role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: gha-migrate-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image tag, network and task definition
+        id: meta
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          tag="${ENVIRONMENT}-${sha}-migrate"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # The image must already exist — this workflow never builds.
+          aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$tag" \
+            --query 'imageDetails[0].imagePushedAt' --output text \
+            || { echo "::error::no image ${tag} in ECR — run 'ECR publish (staging)' for ${sha} first"; exit 1; }
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+          echo "image=${registry}/${ECR_REPOSITORY}:${tag}" >> "$GITHUB_OUTPUT"
+
+          # Network by tag (terraform/modules/network): the public subnets carry
+          # the tasks (no NAT gateway), the app security group is what the
+          # database accepts.
+          subnets=$(aws ec2 describe-subnets \
+            --filters "Name=tag:Name,Values=acme-${ENVIRONMENT}-public-*" "Name=tag:Project,Values=acme" \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          sg=$(aws ec2 describe-security-groups \
+            --filters "Name=group-name,Values=acme-app-${ENVIRONMENT}" "Name=tag:Project,Values=acme" \
+            --query 'SecurityGroups[0].GroupId' --output text)
+          [ -n "$subnets" ] && [ "$sg" != "None" ] || { echo "::error::staging network not found — has terraform/staging/env been applied?"; exit 1; }
+          echo "subnets=$subnets" >> "$GITHUB_OUTPUT"
+          echo "sg=$sg" >> "$GITHUB_OUTPUT"
+          echo "subnets=$subnets sg=$sg"
+
+      # Terraform owns the family and its shape (roles, secrets, logging); this
+      # step only swaps the image tag and registers the result as a new revision.
+      - name: Register a task-definition revision with this commit's image
+        id: taskdef
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" --query taskDefinition > current.json
+          jq --arg image "$IMAGE" '
+            .containerDefinitions[0].image = $image
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)
+          ' current.json > next.json
+          arn=$(aws ecs register-task-definition --cli-input-json file://next.json \
+                  --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+          echo "registered $arn"
+
+      - name: Run — prisma migrate deploy
+        id: deploy
+        env:
+          TASKDEF: ${{ steps.taskdef.outputs.arn }}
+          SUBNETS: ${{ steps.meta.outputs.subnets }}
+          SG: ${{ steps.meta.outputs.sg }}
+        run: |
+          set -euo pipefail
+          run_task() { # $1 = label, remaining = container command override (empty = image CMD)
+            local label="$1"; shift
+            local overrides='{}'
+            if [ $# -gt 0 ]; then
+              overrides=$(jq -cn --args '{containerOverrides:[{name:"migrate",command:$ARGS.positional}]}' "$@")
+            fi
+            local task
+            task=$(aws ecs run-task --cluster "$ECS_CLUSTER" --task-definition "$TASKDEF" \
+              --launch-type FARGATE --started-by "gha-${GITHUB_RUN_ID}-${label}" \
+              --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG}],assignPublicIp=ENABLED}" \
+              --overrides "$overrides" \
+              --query 'tasks[0].taskArn' --output text)
+            echo "task ${label}: ${task##*/}"
+            aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$task"
+            local exit_code stop_reason
+            exit_code=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$task" \
+              --query 'tasks[0].containers[0].exitCode' --output text)
+            stop_reason=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$task" \
+              --query 'tasks[0].stoppedReason' --output text)
+            echo "--- log (${label}) ---"
+            aws logs get-log-events --log-group-name "$LOG_GROUP" \
+              --log-stream-name "migrate/migrate/${task##*/}" --start-from-head \
+              --query 'events[].message' --output text 2>/dev/null | tee "task-${label}.log" || echo "(no log stream yet)"
+            echo "--- exit=${exit_code} reason=${stop_reason}"
+            [ "$exit_code" = "0" ]
+          }
+          run_task deploy
+          expected=$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          grep -q "${expected} migrations found" task-deploy.log
+
+      - name: Verify — prisma migrate status
+        env:
+          TASKDEF: ${{ steps.taskdef.outputs.arn }}
+          SUBNETS: ${{ steps.meta.outputs.subnets }}
+          SG: ${{ steps.meta.outputs.sg }}
+        run: |
+          set -euo pipefail
+          overrides=$(jq -cn '{containerOverrides:[{name:"migrate",command:["migrate","status"]}]}')
+          task=$(aws ecs run-task --cluster "$ECS_CLUSTER" --task-definition "$TASKDEF" \
+            --launch-type FARGATE --started-by "gha-${GITHUB_RUN_ID}-status" \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG}],assignPublicIp=ENABLED}" \
+            --overrides "$overrides" --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$task"
+          aws logs get-log-events --log-group-name "$LOG_GROUP" \
+            --log-stream-name "migrate/migrate/${task##*/}" --start-from-head \
+            --query 'events[].message' --output text | tee status.log
+          grep -q "Database schema is up to date" status.log

@@ -1,0 +1,309 @@
+name: ECR publish (staging)
+
+# Builds the application image (one image per environment, linux/amd64) and
+# publishes it to ECR WITHOUT any AWS secret in the repository: GitHub's OIDC
+# token → acme-gha-ecr-publisher-staging (trust pinned to this environment).
+#
+# Nothing is pushed before the artefact has proven itself on this runner:
+#   1. the runtime image boots with throwaway secrets and answers
+#      /api/health/live without a database,
+#   2. the migrate image applies every migration to a disposable postgres:17
+#      service container — the RDS target engine (assessment §12, decided
+#      2026-08-27); docker-compose.test.yml stays on 15 until the cutover
+#      because it mirrors the CURRENT production database,
+#   3. no .env reached any layer, and the image size is logged.
+#
+# Runs on demand and whenever the image inputs change on any branch: the
+# Dockerfile itself, and the four files the build is keyed on (dependencies,
+# Next config, Prisma schema). Source changes alone do not rebuild until the
+# deploy trigger — every push to main — arrives with the first rollout
+# (assessment §11.2, phase 4). workflow_dispatch only resolves workflows that
+# already exist on the default branch.
+#
+# NEXT_PUBLIC_* values are inlined at build time and therefore come from the
+# `staging` environment's VARIABLES (never secrets — they end up in the client
+# bundle anyway). Unset ones fall back to placeholders so the pipeline still
+# proves itself; the resolve step warns about each one.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/ecr-publish-staging.yml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'next.config.js'
+      - 'prisma/schema.prisma'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: ecr-publish-staging
+
+env:
+  AWS_REGION: eu-central-1
+  # Not a secret: the ARN only reveals the account id, which CLAUDE.md lists anyway.
+  AWS_ROLE_ARN: arn:aws:iam::222222222222:role/acme-gha-ecr-publisher-staging
+  ECR_REPOSITORY: acme
+  ECR_CACHE_REPOSITORY: acme-buildcache
+  # Prefix-first — the ECR lifecycle rules match on prefixes (terraform/README.md).
+  IMAGE_TAG: staging-${{ github.sha }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: staging
+    # A full Next.js build from a cold cache takes ~10 min here; 40 leaves room
+    # for the smoke + migrate checks and the push without letting a hang eat
+    # the month's minutes.
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: acme_migrate_check
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Prints the claims the trust policy is pinned to — never the token itself.
+      - name: Show OIDC claims
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+            core.info(`sub=${claims.sub}`);
+            core.info(`aud=${claims.aud}`);
+            core.info(`job_workflow_ref=${claims.job_workflow_ref}`);
+
+      - name: Assume the publisher role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: gha-ecr-publish-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Who am I
+        run: aws sts get-caller-identity
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image names, cache refs and build arguments
+        id: meta
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          # Build-time values from the `staging` environment variables.
+          VAR_APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL }}
+          VAR_MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+          VAR_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
+          VAR_VAPID_PUBLIC_KEY: ${{ vars.NEXT_PUBLIC_VAPID_PUBLIC_KEY }}
+          VAR_TURNSTILE_SITE_KEY: ${{ vars.NEXT_PUBLIC_TURNSTILE_SITE_KEY }}
+          VAR_IN_APP_TOURS: ${{ vars.NEXT_PUBLIC_IN_APP_TOURS }}
+        run: |
+          set -euo pipefail
+          echo "image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "migrate_image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}-migrate" >> "$GITHUB_OUTPUT"
+          echo "dbtools_image=${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}-dbtools" >> "$GITHUB_OUTPUT"
+          # One cache ref per branch (slashes are not valid in a tag), main as fallback.
+          branch_ref="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9_.-' '-')"
+          echo "cache_branch=${REGISTRY}/${ECR_CACHE_REPOSITORY}:${branch_ref}" >> "$GITHUB_OUTPUT"
+          echo "cache_main=${REGISTRY}/${ECR_CACHE_REPOSITORY}:main" >> "$GITHUB_OUTPUT"
+
+          # Placeholders keep the pipeline provable before the staging URL exists
+          # (it is minted by the first rollout). Every fallback is announced on
+          # stderr — stdout inside the block IS the build-args value, so a
+          # warning printed there would become a bogus --build-arg.
+          emit() { # name value [default]  — no default: leave the ARG unset
+            if [ -n "$2" ]; then echo "$1=$2"; return; fi
+            if [ -n "${3:-}" ]; then
+              echo "::warning title=staging variable unset::$1 is not set on the staging environment — building with '$3'" >&2
+              echo "$1=$3"
+            else
+              echo "::warning title=staging variable unset::$1 is not set on the staging environment — left unset" >&2
+            fi
+          }
+          {
+            echo 'build_args<<EOF_ARGS'
+            emit NEXT_PUBLIC_APP_URL "$VAR_APP_URL" "https://staging.invalid"
+            emit NEXT_PUBLIC_MARKETING_URL "$VAR_MARKETING_URL" "https://example.com"
+            emit NEXT_PUBLIC_API_URL "$VAR_API_URL"
+            emit NEXT_PUBLIC_VAPID_PUBLIC_KEY "$VAR_VAPID_PUBLIC_KEY"
+            emit NEXT_PUBLIC_TURNSTILE_SITE_KEY "$VAR_TURNSTILE_SITE_KEY"
+            emit NEXT_PUBLIC_IN_APP_TOURS "$VAR_IN_APP_TOURS"
+            echo 'EOF_ARGS'
+          } >> "$GITHUB_OUTPUT"
+
+      # The repository is IMMUTABLE: a re-run of an already published commit
+      # must still verify the build, but skip the push instead of failing on it.
+      - name: Check whether this commit is already published
+        id: published
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "::notice::${IMAGE_TAG} already exists in ECR — the push steps are skipped"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # `load` puts the image into the runner's daemon so it can be run below;
+      # the push happens explicitly after the checks. mode=max also exports the
+      # deps/build stages, so the next build on this branch starts warm.
+      - name: Build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+          cache-to: type=registry,ref=${{ steps.meta.outputs.cache_branch }},mode=max
+
+      # Shares base/pnpm/deps with the build above through the builder's local
+      # cache; its own stage is a ~20 s `pnpm install prisma`.
+      - name: Build the migrate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrate
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.migrate_image }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+
+      # The database gates and probes, so they can run inside the VPC where the
+      # RDS instance is reachable (check-rls-coverage, check-app-role-grants,
+      # check-migration-preflight, the cross-tenant probe). Shares
+      # base/pnpm/deps with the builds above.
+      - name: Build the dbtools image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: dbtools
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.dbtools_image }}
+          cache-from: |
+            type=registry,ref=${{ steps.meta.outputs.cache_branch }}
+            type=registry,ref=${{ steps.meta.outputs.cache_main }}
+
+      - name: Image sizes and layer hygiene
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DBTOOLS_IMAGE: ${{ steps.meta.outputs.dbtools_image }}
+        run: |
+          set -euo pipefail
+          for img in "$IMAGE" "$MIGRATE_IMAGE" "$DBTOOLS_IMAGE"; do
+            size=$(docker image inspect --format '{{.Size}}' "$img")
+            echo "::notice title=image size::${img##*/} = $((size / 1024 / 1024)) MB"
+            # No layer instruction may mention a .env file …
+            if docker history --no-trunc --format '{{.CreatedBy}}' "$img" | grep -E '\.env'; then
+              echo "::error::a layer of $img references a .env file"; exit 1
+            fi
+            # … and no .env file may exist in the filesystem (node_modules ships
+            # harmless .env.example files, those are excluded).
+            leaked=$(docker run --rm --entrypoint find "$img" / -xdev -name '.env*' -not -path '*/node_modules/*' 2>/dev/null || true)
+            if [ -n "$leaked" ]; then
+              echo "::error::.env file inside $img:"; echo "$leaked"; exit 1
+            fi
+          done
+          echo "no .env in any layer or filesystem"
+
+      # Throwaway secrets for the boot-time validators (src/instrumentation.ts).
+      # Generated here, used once, never written anywhere. DATABASE_URL points at
+      # a closed port on purpose: liveness must answer without a database.
+      - name: Smoke test — /api/health/live without a database
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          rnd() { openssl rand -hex 32; }
+          docker run -d --name acme-smoke -p 3000:3000 \
+            -e NEXT_PUBLIC_APP_URL=https://staging.invalid \
+            -e DATABASE_URL=postgresql://nobody:nobody@127.0.0.1:1/nowhere \
+            -e DATABASE_MIGRATE_URL=postgresql://nobody:nobody@127.0.0.1:1/nowhere \
+            -e JWT_SECRET="$(rnd)" -e TOTP_TEMP_SECRET="$(rnd)" -e TRUSTED_DEVICE_SECRET="$(rnd)" \
+            -e ADMIN_JWT_SECRET="$(rnd)" -e ADMIN_TOTP_TEMP_SECRET="$(rnd)" -e IMPERSONATION_SECRET="$(rnd)" \
+            "$IMAGE"
+          ok=0
+          out=""
+          for _ in $(seq 1 30); do
+            if out=$(curl -fsS http://127.0.0.1:3000/api/health/live 2>/dev/null); then
+              echo "$out"; ok=1; break
+            fi
+            sleep 2
+          done
+          echo "--- container log ---"; docker logs acme-smoke
+          docker rm -f acme-smoke >/dev/null
+          [ "$ok" = 1 ] || { echo "::error::/api/health/live did not answer 200 within 60 s"; exit 1; }
+          echo "$out" | grep -q '"status":"ok"'
+
+      - name: Migrate test — every migration against a disposable postgres:17
+        env:
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DB_URL: postgresql://postgres:postgres@127.0.0.1:5432/acme_migrate_check
+        run: |
+          set -euo pipefail
+          expected=$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          echo "expecting ${expected} migrations"
+          docker run --rm --network host \
+            -e DATABASE_URL="$DB_URL" -e DATABASE_MIGRATE_URL="$DB_URL" \
+            "$MIGRATE_IMAGE" | tee migrate.log
+          grep -q "${expected} migrations found" migrate.log
+          # A second run must find nothing to do.
+          docker run --rm --network host \
+            -e DATABASE_URL="$DB_URL" -e DATABASE_MIGRATE_URL="$DB_URL" \
+            "$MIGRATE_IMAGE" migrate status | tee status.log
+          grep -q "Database schema is up to date" status.log
+
+      - name: Push both images
+        if: steps.published.outputs.exists == 'false'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          MIGRATE_IMAGE: ${{ steps.meta.outputs.migrate_image }}
+          DBTOOLS_IMAGE: ${{ steps.meta.outputs.dbtools_image }}
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE"
+          docker push "$MIGRATE_IMAGE"
+          docker push "$DBTOOLS_IMAGE"
+          echo "pushed $IMAGE, $MIGRATE_IMAGE and $DBTOOLS_IMAGE"
+
+      - name: Verify the images exist in ECR
+        run: |
+          aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" imageTag="${IMAGE_TAG}-migrate" imageTag="${IMAGE_TAG}-dbtools" \
+            --query 'imageDetails[].{tags:imageTags,pushedAt:imagePushedAt,sizeBytes:imageSizeInBytes}' \
+            --output table

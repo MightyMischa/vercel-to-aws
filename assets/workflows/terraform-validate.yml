@@ -1,0 +1,43 @@
+name: Terraform validate
+
+# Static checks only — no AWS credentials, no backend, no plan. Catches syntax,
+# formatting and provider-schema errors before an operator runs a real plan.
+
+on:
+  push:
+    branches: [main]
+    paths: ['terraform/**']
+  pull_request:
+    paths: ['terraform/**']
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        root:
+          - terraform/staging/bootstrap
+          - terraform/staging/platform
+          - terraform/staging/env
+          - terraform/prod/bootstrap
+          - terraform/prod/platform
+          - terraform/prod/env
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.15.8'
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive terraform
+
+      - name: terraform validate (${{ matrix.root }})
+        working-directory: ${{ matrix.root }}
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
